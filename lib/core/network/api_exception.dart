@@ -28,6 +28,11 @@ class ApiException implements Exception {
   bool get isOffline => kind == ApiErrorKind.network;
   bool get isAuth => kind == ApiErrorKind.unauthorized;
   bool get isForbidden => kind == ApiErrorKind.forbidden;
+
+  /// The API itself refused this session. The 401 or 403 page of a company proxy
+  /// is not that: with no envelope to read, its code is `HTTP_403`.
+  bool get endsSession => (isAuth || isForbidden) && code != 'HTTP_$statusCode';
+
   bool get isConflict => statusCode == 409;
   bool get isValidation => statusCode == 400 || statusCode == 422;
 
