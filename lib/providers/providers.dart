@@ -163,8 +163,11 @@ class AuthState {
 enum AuthStatus { unknown, authenticated, unauthenticated }
 
 class AuthController extends Notifier<AuthState> {
+  Timer? _checkAgain;
+
   @override
   AuthState build() {
+    ref.onDispose(() => _checkAgain?.cancel());
     // Restore synchronously from the cached user so the very first frame already
     // knows the role — the router needs it to pick a landing route, and an async
     // restore here would show a login flash to an already-signed-in operator.
@@ -187,21 +190,33 @@ class AuthController extends Notifier<AuthState> {
     return const AuthState(status: AuthStatus.unauthenticated);
   }
 
+  /// Checks the restored session with the server.
+  ///
+  /// Only a refusal ends it. Without an answer the cached session stands and the
+  /// app keeps working from the local cache. It is asked again every ten seconds,
+  /// because the upload of what is entered meanwhile starts with the answer.
   Future<void> _revalidate() async {
+    final userId = state.user?.id;
+    if (userId == null) return;
+    // Signed out, or someone else signed in, while it was asked.
+    bool outdated() => state.user?.id != userId;
+
+    var answered = false;
     try {
       final user = await ref.read(authRepositoryProvider).me();
+      if (outdated()) return;
+      answered = true;
       await ref.read(tokenStoreProvider).saveUser(user.toJson());
       // A role change or a deactivation server-side takes effect here.
       state = state.copyWith(user: user, status: AuthStatus.authenticated);
       await _afterAuthenticated();
     } on ApiException catch (e) {
-      // Offline is NOT a reason to sign someone out — the cached session stands
-      // and the app keeps working from the local cache.
-      if (e.isAuth) {
-        await _clear();
-      }
+      if (e.endsSession && !outdated()) await _clear();
     } catch (_) {
-      // Same reasoning.
+      // Not an answer of the API's: the same as none.
+    }
+    if (!answered && !outdated()) {
+      _checkAgain = Timer(const Duration(seconds: 10), _revalidate);
     }
   }
 
@@ -301,7 +316,7 @@ class AuthController extends Notifier<AuthState> {
     return wiped;
   }
 
-  /// Called by the API client when a refresh finally fails.
+  /// Called by the API client when the server refuses a refresh.
   void onSessionExpired() {
     if (state.status != AuthStatus.unauthenticated) {
       // A session the server has ended is a sign-out too (not awaited).

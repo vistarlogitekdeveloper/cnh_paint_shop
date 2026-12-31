@@ -8,6 +8,8 @@ import '../storage/token_store.dart';
 import '../telemetry/telemetry.dart';
 import 'api_exception.dart';
 
+enum _Renewal { done, refused, noAnswer }
+
 /// The typed HTTP client for the CNH Paint Shop module.
 ///
 /// Owns three things the rest of the app should never have to think about:
@@ -77,7 +79,7 @@ class ApiClient {
   /// revokes the whole family when a revoked one is replayed, four of those five
   /// would present an already-used token and log the user out — the exact bug
   /// that makes token rotation feel broken.
-  Future<bool>? _refreshGate;
+  Future<_Renewal>? _refreshGate;
 
   Future<void> _onRequest(
     RequestOptions options,
@@ -134,8 +136,19 @@ class ApiClient {
       return;
     }
 
-    final refreshed = await _refreshOnce();
-    if (!refreshed) {
+    final renewal = await _refreshOnce();
+    if (renewal == _Renewal.noAnswer) {
+      // Not the 401: that would say the session has expired. This one says that
+      // there is no connection and that entries are saved on the device.
+      handler.next(
+        DioException.connectionError(
+          requestOptions: error.requestOptions,
+          reason: 'the session could not be renewed',
+        ),
+      );
+      return;
+    }
+    if (renewal == _Renewal.refused) {
       await _tokens.clearSession();
       onSessionExpired?.call();
       handler.next(error);
@@ -157,15 +170,22 @@ class ApiClient {
   }
 
   /// Refreshes the access token, coalescing concurrent callers onto one attempt.
-  Future<bool> _refreshOnce() {
+  Future<_Renewal> _refreshOnce() {
     return _refreshGate ??= _doRefresh().whenComplete(
       () => _refreshGate = null,
     );
   }
 
-  Future<bool> _doRefresh() async {
+  /// Only a refusal ends the session. No answer, or one that is not the API's
+  /// (a Wi-Fi dead spot, a deploy, a proxy), says nothing about it: the tokens
+  /// stay and the next request tries again.
+  Future<_Renewal> _doRefresh() async {
     final refresh = await _tokens.refreshToken();
-    if (refresh == null || _tokens.refreshExpired) return false;
+    if (refresh == null || _tokens.refreshExpired) return _Renewal.refused;
+
+    // Signed out, or someone else signed in, while this was asked: the answer
+    // is about a session that is no longer the one on the device.
+    Future<bool> outdated() async => await _tokens.refreshToken() != refresh;
 
     try {
       // A BARE Dio: going through `_dio` would run this call through the same
@@ -177,18 +197,19 @@ class ApiClient {
           receiveTimeout: Env.connectTimeout,
           contentType: Headers.jsonContentType,
         ),
-      );
+      )..httpClientAdapter = _dio.httpClientAdapter;
       final response = await bare.post<Map<String, dynamic>>(
         '/auth/refresh',
         data: {'refresh_token': refresh},
       );
 
       final data = response.data?['data'];
-      if (data is! Map) return false;
+      if (data is! Map) return _Renewal.noAnswer;
 
       final access = data['access_token'];
       final newRefresh = data['refresh_token'];
-      if (access is! String || newRefresh is! String) return false;
+      if (access is! String || newRefresh is! String) return _Renewal.noAnswer;
+      if (await outdated()) return _Renewal.noAnswer;
 
       await _tokens.saveTokens(
         access: access,
@@ -198,10 +219,11 @@ class ApiClient {
       if (data['user'] is Map<String, dynamic>) {
         await _tokens.saveUser(data['user'] as Map<String, dynamic>);
       }
-      return true;
+      return _Renewal.done;
     } catch (e) {
       debugPrint('[api] refresh failed: $e');
-      return false;
+      final refused = e is DioException && ApiException.fromDio(e).endsSession;
+      return refused && !await outdated() ? _Renewal.refused : _Renewal.noAnswer;
     }
   }
 
