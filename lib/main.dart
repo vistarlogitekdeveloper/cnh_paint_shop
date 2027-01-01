@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -6,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app.dart';
 import 'core/config/env.dart';
 import 'core/db/app_database.dart';
+import 'core/first_frame.dart';
 import 'core/push/push_service.dart';
 import 'core/storage/token_store.dart';
 import 'core/telemetry/telemetry.dart';
@@ -19,7 +22,7 @@ import 'providers/providers.dart';
 /// is a session — and an already-signed-in operator would see a login flash
 /// before being bounced to their dashboard.
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+  final binding = WidgetsFlutterBinding.ensureInitialized();
 
   // Edge-to-edge with transparent system bars, so the ambient background's
   // aurora runs behind the system chrome instead of being cut off by a grey band.
@@ -51,6 +54,7 @@ Future<void> main() async {
   // After the error handler above, which its client-error capture chains to.
   await Telemetry.init();
 
+  unawaited(openWithFonts(binding));
   runApp(
     ProviderScope(
       overrides: [

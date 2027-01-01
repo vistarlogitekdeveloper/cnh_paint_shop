@@ -230,7 +230,6 @@ void main() {
       );
     }
 
-    /// The splash is over the app for its first 2.2 s.
     Future<void> settle(WidgetTester t) async {
       for (var i = 0; i < 10; i++) {
         await t.pump(const Duration(milliseconds: 300));
