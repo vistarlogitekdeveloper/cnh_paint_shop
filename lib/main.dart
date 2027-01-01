@@ -39,8 +39,10 @@ Future<void> main() async {
 
   // Push is optional: without a Firebase config the app runs fine and only loses
   // notifications. A missing google-services.json must never stop the plant from
-  // recording receipts.
-  if (Env.enablePush) {
+  // recording receipts. The browser version has no config at all: it loaded two
+  // scripts from Google at every start, only to find that out, and never opened on
+  // a network that swallows such requests.
+  if (Env.enablePush && !kIsWeb) {
     await PushService.initialise();
   }
 
