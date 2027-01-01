@@ -37,6 +37,7 @@ class SyncService {
     required SyncRepository sync,
     required NestingRepository nesting,
     required TokenStore tokens,
+    required String? Function() userId,
     Connectivity? connectivity,
     // Positional-private fields would leak the underscores into the public
     // constructor, so these are assigned in the initialiser list.
@@ -48,12 +49,18 @@ class SyncService {
         _nesting = nesting,
         // ignore: prefer_initializing_formals
         _tokens = tokens,
+        // ignore: prefer_initializing_formals
+        _userId = userId,
         _connectivity = connectivity ?? Connectivity();
 
   final AppDatabase _db;
   final SyncRepository _sync;
   final NestingRepository _nesting;
   final TokenStore _tokens;
+
+  /// Who is signed in now. The server books what arrives under that person, so
+  /// only their own entries are ever shown or sent.
+  final String? Function() _userId;
   final Connectivity _connectivity;
 
   static const _uuid = Uuid();
@@ -66,6 +73,9 @@ class SyncService {
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   Timer? _periodicTimer;
   bool _flushing = false;
+
+  /// Something was saved while an upload was running: it may have missed it.
+  bool _flushAgain = false;
 
   final _statusController = StreamController<SyncStatus>.broadcast();
   Stream<SyncStatus> get status => _statusController.stream;
@@ -85,17 +95,25 @@ class SyncService {
       _emit(_status.copyWith(online: online));
       // Coming back online is the single best moment to flush — the queue is
       // exactly what has been accumulating while there was no link.
-      if (online) flush();
+      if (online) _catchUp();
     });
 
     // A heartbeat so a `failed` row whose backoff has elapsed is retried even if
     // connectivity never changes and the user never opens the queue screen.
-    _periodicTimer ??= Timer.periodic(const Duration(minutes: 2), (_) => flush());
+    _periodicTimer ??= Timer.periodic(const Duration(minutes: 2), (_) => _catchUp());
 
     // Seed the initial state; connectivity_plus does not replay it.
     _connectivity.checkConnectivity().then((results) {
       _emit(_status.copyWith(online: _isOnline(results)));
     });
+  }
+
+  void _catchUp() {
+    flush();
+    // Pulled at sign-in and at start; again when that had no answer, or is from
+    // an earlier shift.
+    final held = _held;
+    if (held == null || _olderThan(held.at, const Duration(hours: 8))) refreshMasters();
   }
 
   void dispose() {
@@ -110,9 +128,17 @@ class SyncService {
   Future<bool> isOnline() async => _isOnline(await _connectivity.checkConnectivity());
 
   /// Live count of everything not yet accepted by the server, for the badge.
-  Stream<int> watchPendingCount() => _db.watchPendingCount();
+  Stream<int> watchPendingCount() => _ofMine(_db.watchPendingCount, 0);
 
-  Stream<List<OutboxRow>> watchQueue() => _db.watchQueue();
+  Stream<List<OutboxRow>> watchQueue() => _ofMine(_db.watchQueue, const []);
+
+  /// How many entries of other people wait on this device for them to sign in.
+  Stream<int> watchOthersCount() => _ofMine(_db.watchOthersCount, 0);
+
+  Stream<T> _ofMine<T>(Stream<T> Function(String userId) watch, T signedOut) {
+    final userId = _userId();
+    return userId == null ? Stream.value(signedOut) : watch(userId);
+  }
 
   // -------------------------------------------------------------------------
   // Enqueue
@@ -262,9 +288,9 @@ class SyncService {
   /// rows that actually move stock. Order does not matter to the server —
   /// entries carry the photo's client_uuid as a plain value, so the two halves
   /// can arrive in either sequence.
-  Future<void> _flushPhotos() async {
-    while (true) {
-      final batch = await _db.pendingPhotoBatch();
+  Future<void> _flushPhotos(String userId) async {
+    while (_userId() == userId) {
+      final batch = await _db.pendingPhotoBatch(userId: userId);
       if (batch.isEmpty) return;
 
       for (final photo in batch) {
@@ -296,14 +322,22 @@ class SyncService {
   /// Drains the outbox. Safe to call at any time and from anywhere — concurrent
   /// calls collapse onto the one already running.
   Future<SyncStatus> flush({bool force = false}) async {
-    if (_flushing) return _status;
+    final userId = _userId();
+    if (userId == null) return _status;
+    if (_flushing) {
+      _flushAgain = true;
+      return _status;
+    }
 
-    if (!force && !await isOnline()) {
+    // Before the first wait, or two calls at once would both send everything.
+    _flushing = true;
+    final online = force || await isOnline().catchError((_) => true);
+    if (!online) {
+      _flushing = false;
       _emit(_status.copyWith(online: false));
       return _status;
     }
 
-    _flushing = true;
     _emit(_status.copyWith(syncing: true, lastError: null));
 
     var totalAccepted = 0;
@@ -311,11 +345,16 @@ class SyncService {
 
     try {
       // Loop so a large backlog drains fully rather than one batch per trigger.
-      while (true) {
-        final due = await _db.dueForSync(limit: _batchSize);
+      while (_userId() == userId) {
+        final due = await _db.dueForSync(userId: userId, limit: _batchSize);
         if (due.isEmpty) break;
 
         await _db.markInFlight(due.map((r) => r.id).toList());
+        // Somebody else signed in just now: from here it would go up as theirs.
+        if (_userId() != userId) {
+          await _db.releaseInFlight();
+          break;
+        }
 
         final operations = [
           for (final row in due)
@@ -333,7 +372,7 @@ class SyncService {
           for (final item in result.results) {
             if (item.isAccepted) {
               totalAccepted += 1;
-            } else if (item.isConflict) {
+            } else if (item.isRefused) {
               totalConflicts += 1;
               await _db.markConflict(
                 item.clientUuid,
@@ -374,7 +413,7 @@ class SyncService {
       }
 
       await _db.purgeSynced();
-      await _flushPhotos();
+      await _flushPhotos(userId);
       if (totalAccepted > 0) await _tokens.saveLastSyncAt(DateTime.now());
 
       _emit(_status.copyWith(
@@ -387,6 +426,10 @@ class SyncService {
       ));
     } finally {
       _flushing = false;
+      if (_flushAgain) {
+        _flushAgain = false;
+        unawaited(flush());
+      }
     }
 
     return _status;
@@ -412,6 +455,17 @@ class SyncService {
     await flush();
   }
 
+  /// Sends a refused entry again with what the operator corrected in it.
+  Future<bool> correct(
+    int id, {
+    required Map<String, dynamic> payload,
+    required String summary,
+  }) async {
+    final changed = await _db.correct(id, payload: payload, summary: summary);
+    if (changed) await flush();
+    return changed;
+  }
+
   /// Discards a conflicted row the operator has decided to abandon.
   Future<void> discardConflict(int id) => _db.discard(id);
 
@@ -419,18 +473,34 @@ class SyncService {
   // Master cache
   // -------------------------------------------------------------------------
 
+  /// The masters on this device, when they are this person's organisation's.
+  ({String userId, DateTime at, DateTime full})? get _held {
+    final held = _tokens.masters;
+    return held != null && held.userId == _userId() ? held : null;
+  }
+
+  /// Also true for a time in the future: a clock that was wrong.
+  static bool _olderThan(DateTime at, Duration age) => DateTime.now().difference(at).abs() > age;
+
   /// Pulls the masters the entry screens need offline.
   ///
   /// Delta by default: a returning device asks only for what changed since its
   /// last successful pull, which on a plant network is the difference between a
-  /// 2KB response and a 400KB one.
+  /// 2KB response and a 400KB one. Everything once a day, and for somebody else:
+  /// a delta does not say which part is no longer used.
   Future<bool> refreshMasters({bool full = false}) async {
+    final userId = _userId();
+    if (userId == null) return false;
     try {
-      final since = full ? null : _tokens.lastSyncAt;
-      final data = await _sync.bootstrap(since: since);
+      final held = _held;
+      final complete = full || held == null || _olderThan(held.full, const Duration(hours: 20));
+      final data = await _sync.bootstrap(since: complete ? null : held.at);
+      // Signed out, or someone else signed in, while it was asked.
+      if (_userId() != userId) return false;
       final now = DateTime.now();
 
       await _db.cacheMasters(
+        complete: complete,
         lines: [
           for (final line in data.lines)
             CachedLine(
@@ -480,7 +550,11 @@ class SyncService {
         ],
       );
 
-      await _tokens.saveLastSyncAt(data.serverTime);
+      await _tokens.saveMasters((
+        userId: userId,
+        at: data.serverTime,
+        full: complete ? data.serverTime : held.full,
+      ));
       return true;
     } catch (e) {
       debugPrint('[sync] master refresh failed: $e');
@@ -488,11 +562,76 @@ class SyncService {
     }
   }
 
-  Future<List<CachedPart>> cachedParts() => _db.allCachedParts();
-  Future<List<CachedPart>> searchCachedParts(String term) => _db.searchCachedParts(term);
-  Future<List<CachedPattern>> cachedPatterns(String lineId) => _db.cachedPatternsForLine(lineId);
-  Future<List<CachedLine>> cachedLines() => _db.allCachedLines();
-  Future<bool> hasCachedMasters() => _db.hasCachedMasters();
+  /// The lines this device knows, or null when it knows none.
+  Future<List<ProductionLine>?> knownLines() async {
+    if (_held == null) return null;
+    return [
+      for (final l in await _db.allCachedLines())
+        ProductionLine(
+          id: l.id,
+          code: l.code,
+          name: l.name,
+          yellowThreshold: l.yellowThreshold,
+          redThreshold: l.redThreshold,
+          runsDriveConsumption: l.runsDriveConsumption,
+          sortOrder: l.sortOrder,
+        ),
+    ];
+  }
+
+  Future<List<Pattern>?> knownPatterns(String lineId) async {
+    if (_held == null) return null;
+    return [for (final p in await _db.cachedPatternsForLine(lineId)) _patternOf(p)];
+  }
+
+  /// One pattern with its positions, each with its part.
+  Future<({Pattern pattern, List<PatternItem> items})?> knownPattern(String id) async {
+    final row = _held == null ? null : await _db.cachedPattern(id);
+    if (row == null) return null;
+    final parts = {for (final p in await _db.allCachedParts()) p.id: _partOf(p)};
+    return (
+      pattern: _patternOf(row),
+      items: [
+        for (final item in asList(jsonDecode(row.itemsJson)).map(PatternItem.fromJson))
+          PatternItem(
+            partId: item.partId,
+            seqNo: item.seqNo,
+            qtyPerFrame: item.qtyPerFrame,
+            part: parts[item.partId],
+          ),
+      ],
+    );
+  }
+
+  /// Parts by number or description. Their stock is as of the last pull, so it
+  /// is not to be shown.
+  Future<List<Part>> searchKnownParts(String term) async =>
+      _held == null ? const [] : [for (final p in await _db.searchCachedParts(term)) _partOf(p)];
+
+  static Part _partOf(CachedPart p) => Part(
+        id: p.id,
+        unpaintedPn: p.unpaintedPn,
+        paintedPn: p.paintedPn,
+        description: p.description,
+        colorShade: p.colorShade,
+        partType: PartType.fromWire(p.partType),
+        station: p.station,
+        rackCode: p.rackCode,
+        isBulky: p.isBulky,
+        availableStock: p.availableStock,
+      );
+
+  static Pattern _patternOf(CachedPattern p) => Pattern(
+        id: p.id,
+        lineId: p.lineId,
+        code: p.code,
+        name: p.name,
+        plannedSurface: p.plannedSurface,
+        shade: p.shade,
+        isSpecial: p.isSpecial,
+        // Only whether it is approved is known here, not when.
+        approvedAt: p.isSpecial && p.approved ? p.cachedAt : null,
+      );
 
   /// Queues a pallet photo for upload. Bytes land on disk before this returns,
   /// so the capture survives the app being killed on the walk back.
@@ -513,14 +652,16 @@ class SyncService {
       lineId: lineId,
       patternId: patternId,
       nestingFrameNo: nestingFrameNo,
+      userId: _userId(),
     );
   }
 
-  Future<int> pendingPhotoCount() => _db.pendingPhotoCount();
-
-  /// Called on logout so a shared tablet does not leak one user's queued entries
-  /// to whoever signs in next.
-  Future<void> wipe() => _db.wipe();
+  /// Called on logout. Entries and photos that have not gone up stay, under the
+  /// name of whoever made them ([AppDatabase.wipe]).
+  Future<void> wipe() async {
+    await _tokens.saveMasters(null);
+    await _db.wipe();
+  }
 }
 
 /// A snapshot of the sync subsystem, for the offline banner and the queue screen.

@@ -153,13 +153,18 @@ const _user = {
 /// Stands for the uploader: what counts here is that it was started.
 class _Sync implements SyncService {
   int started = 0;
+  int flushed = 0;
 
   @override
   void start() => started++;
   @override
   Future<bool> refreshMasters({bool full = false}) async => true;
   @override
-  Future<SyncStatus> flush({bool force = false}) async => currentStatus;
+  Future<SyncStatus> flush({bool force = false}) async {
+    flushed++;
+    return currentStatus;
+  }
+
   @override
   SyncStatus get currentStatus => const SyncStatus();
   @override
@@ -247,14 +252,16 @@ void main() {
           expect(find.byType(AppShell), findsOneWidget);
           expect(find.byType(LoginScreen), findsNothing);
           expect(await _saved(), [access, 'r1']);
-          expect(sync.started, 0);
+          // Watching the connection already; uploading once the server answers.
+          expect(sync.started, greaterThan(0));
+          expect(sync.flushed, 0);
 
           // And by itself, once the server answers: what was entered meanwhile
           // is uploaded from then on.
           server.down = null;
           await t.pump(const Duration(seconds: 10));
           await settle(t);
-          expect(sync.started, 1);
+          expect(sync.flushed, 1);
           expect(find.byType(AppShell), findsOneWidget);
 
           final asked = server.count('/auth/me');
@@ -293,7 +300,7 @@ void main() {
       await settle(t);
       expect(find.byType(LoginScreen), findsOneWidget);
       expect(server.count('/auth/me'), asked);
-      expect(sync.started, 0);
+      expect(sync.flushed, 0);
       await close(t);
     });
   });

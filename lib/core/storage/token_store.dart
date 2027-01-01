@@ -38,6 +38,7 @@ class TokenStore {
   static const _kThemeMode = 'cnh.theme_mode';
   static const _kLastSync = 'cnh.last_sync_at';
   static const _kFcmToken = 'cnh.fcm_token';
+  static const _kMasters = 'cnh.masters';
 
   final FlutterSecureStorage _secure;
   final SharedPreferences _prefs;
@@ -106,6 +107,11 @@ class TokenStore {
     _refreshCache = refresh;
     return StoredSession.renewed;
   }
+
+  /// Whether a request that was sent with [authorization] is the signed-in
+  /// person's. It is not when somebody else has signed in since.
+  Future<bool> isMine(Object? authorization) async =>
+      authorization is! String || _personOf(authorization) == _personOf(await accessToken());
 
   /// Who an access token is for. Only compared, never trusted.
   static String? _personOf(String? accessToken) {
@@ -187,6 +193,27 @@ class TokenStore {
 
   Future<void> saveLastSyncAt(DateTime at) =>
       _prefs.setString(_kLastSync, at.toIso8601String());
+
+  /// Whose parts, patterns and lines the device holds, and as of when: [at] the
+  /// last pull, [full] the last complete one. Null when it holds none.
+  ({String userId, DateTime at, DateTime full})? get masters {
+    final raw = _prefs.getStringList(_kMasters);
+    final at = raw == null ? null : DateTime.tryParse(raw[1]);
+    final full = raw == null ? null : DateTime.tryParse(raw[2]);
+    return at == null || full == null ? null : (userId: raw![0], at: at, full: full);
+  }
+
+  Future<void> saveMasters(({String userId, DateTime at, DateTime full})? of) async {
+    if (of == null) {
+      await _prefs.remove(_kMasters);
+    } else {
+      await _prefs.setStringList(_kMasters, [
+        of.userId,
+        of.at.toUtc().toIso8601String(),
+        of.full.toUtc().toIso8601String(),
+      ]);
+    }
+  }
 
   String? get fcmToken => _prefs.getString(_kFcmToken);
   Future<void> saveFcmToken(String token) => _prefs.setString(_kFcmToken, token);

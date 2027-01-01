@@ -138,7 +138,12 @@ class ApiClient {
       return;
     }
 
-    final renewal = await _refreshOnce();
+    // Somebody else has signed in since it was sent: it is not repeated in their
+    // name, and says nothing about their session.
+    final mine = await _tokens.isMine(
+      error.requestOptions.headers['Authorization'],
+    );
+    final renewal = mine ? await _refreshOnce() : _Renewal.noAnswer;
     if (renewal == _Renewal.noAnswer) {
       // Not the 401: that would say the session has expired. This one says that
       // there is no connection and that entries are saved on the device.

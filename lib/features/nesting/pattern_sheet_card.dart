@@ -63,7 +63,8 @@ class _PatternSheetCardState extends ConsumerState<PatternSheetCard> {
 
   @override
   Widget build(BuildContext context) {
-    final patterns = (ref.watch(patternsProvider).valueOrNull ?? const <Pattern>[])
+    final async = ref.watch(patternsProvider);
+    final patterns = (async.valueOrNull ?? const <Pattern>[])
         .where((pattern) => pattern.isActive)
         .toList();
 
@@ -79,7 +80,16 @@ class _PatternSheetCardState extends ConsumerState<PatternSheetCard> {
                 'start at the sheet’s own Pattern Qty — check them and save.',
           ),
 
-          if (patterns.isEmpty)
+          if (!async.hasValue && async.isLoading)
+            const VSkeletonList(rows: 1, height: 56)
+          else if (!async.hasValue)
+            VErrorState(
+              title: 'Could not load the patterns',
+              message: describeError(async.error!),
+              compact: true,
+              onRetry: () => ref.invalidate(patternsProvider),
+            )
+          else if (patterns.isEmpty)
             const VEmptyState(
               title: 'No patterns on this line',
               message: 'A Planner sets frames up under Patterns. Until then, the '

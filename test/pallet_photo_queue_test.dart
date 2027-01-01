@@ -28,7 +28,7 @@ void main() {
       nestingFrameNo: 'PF-22',
     );
 
-    final batch = await db.pendingPhotoBatch();
+    final batch = await db.pendingPhotoBatch(userId: 'asha');
     expect(batch, hasLength(1));
     expect(batch.single.clientUuid, 'photo-1');
     expect(batch.single.bytes, hasLength(2048));
@@ -59,7 +59,7 @@ void main() {
     await db.photoFailed('photo-1', 'No connection to the server.');
     await db.photoFailed('photo-1', 'No connection to the server.');
 
-    final row = (await db.pendingPhotoBatch()).single;
+    final row = (await db.pendingPhotoBatch(userId: 'asha')).single;
     // This is the assertion that matters: the operator's only copy survives.
     expect(row.bytes, hasLength(512));
     expect(row.attempts, 2);
@@ -87,19 +87,21 @@ void main() {
       bytes: jpeg(16),
       capturedAt: DateTime(2026, 8, 19, 8),
     );
-    final batch = await db.pendingPhotoBatch();
+    final batch = await db.pendingPhotoBatch(userId: 'asha');
     expect(batch.first.clientUuid, 'older');
   });
 
-  test('logout wipes queued photos with the rest of the device data', () async {
-    // A shared shop-floor tablet must not hand one operator's pallet photo to
-    // whoever signs in next.
+  test('logout keeps a photo that has not gone up, for the person who took it', () async {
+    // A shared shop-floor tablet must not lose one operator's pallet photo, nor
+    // hand it to whoever signs in next.
     await db.queuePhoto(
       clientUuid: 'photo-1',
       bytes: jpeg(64),
       capturedAt: DateTime(2026, 8, 19),
+      userId: 'asha',
     );
     await db.wipe();
-    expect(await db.pendingPhotoCount(), 0);
+    expect(await db.pendingPhotoBatch(userId: 'bala'), isEmpty);
+    expect(await db.pendingPhotoBatch(userId: 'asha'), hasLength(1));
   });
 }

@@ -167,6 +167,10 @@ class PendingPhotos extends Table {
   IntColumn get attempts => integer().withDefault(const Constant(0))();
   TextColumn get lastError => text().nullable()();
 
+  /// Who took it, like [OutboxItems.userId]. Null only on a photo from before
+  /// this column whose entry has already gone up.
+  TextColumn get userId => text().nullable()();
+
   @override
   Set<Column> get primaryKey => {id};
 }
@@ -179,7 +183,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.memory() : super(openInMemoryDatabase());
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -190,7 +194,16 @@ class AppDatabase extends _$AppDatabase {
         // upgrade this database has ever run, so it deliberately does the
         // smallest possible thing.
         onUpgrade: (m, from, to) async {
-          if (from < 2) await m.createTable(pendingPhotos);
+          if (from < 2) {
+            await m.createTable(pendingPhotos);
+          } else if (from < 3) {
+            // v2 -> v3: whose photo it is, taken from the entry it belongs to.
+            await m.addColumn(pendingPhotos, pendingPhotos.userId);
+            await customStatement(
+              'UPDATE pending_photos SET user_id = (SELECT o.user_id FROM outbox_items o '
+              "WHERE o.payload LIKE '%' || pending_photos.client_uuid || '%' LIMIT 1)",
+            );
+          }
         },
         beforeOpen: (details) async {
           // Foreign keys are off by default in SQLite.
@@ -239,17 +252,19 @@ class AppDatabase extends _$AppDatabase {
     );
   }
 
-  /// Rows ready to upload, oldest first.
+  /// Rows of [userId] ready to upload, oldest first. Nobody else's: the server
+  /// books an entry under whoever is signed in when it arrives.
   ///
   /// Order matters: two entries for the same part must reach the server in the
   /// order the operator made them, so the ledger reads chronologically.
-  Future<List<OutboxRow>> dueForSync({int limit = 100}) {
+  Future<List<OutboxRow>> dueForSync({required String userId, int limit = 100}) {
     final now = DateTime.now();
     return (select(outboxItems)
           ..where((t) =>
-              t.state.equalsValue(OutboxState.pending) |
-              (t.state.equalsValue(OutboxState.failed) &
-                  (t.nextAttemptAt.isSmallerOrEqualValue(now) | t.nextAttemptAt.isNull())))
+              t.userId.equals(userId) &
+              (t.state.equalsValue(OutboxState.pending) |
+                  (t.state.equalsValue(OutboxState.failed) &
+                      (t.nextAttemptAt.isSmallerOrEqualValue(now) | t.nextAttemptAt.isNull()))))
           ..orderBy([(t) => OrderingTerm.asc(t.queuedAt)])
           ..limit(limit))
         .get();
@@ -330,20 +345,27 @@ class AppDatabase extends _$AppDatabase {
     );
   }
 
-  /// The badge number: everything not yet accepted, INCLUDING conflicts.
+  /// The badge number: everything of [userId] not yet accepted, INCLUDING
+  /// conflicts.
   ///
   /// Conflicts count deliberately. They are unresolved work sitting on the
   /// device, and hiding them from the badge is how an entry gets silently lost.
-  Stream<int> watchPendingCount() {
+  Stream<int> watchPendingCount(String userId) => _watchCount(outboxItems.userId.equals(userId));
+
+  /// Entries other people made on this device that have not gone up yet.
+  Stream<int> watchOthersCount(String userId) =>
+      _watchCount(outboxItems.userId.isNull() | outboxItems.userId.equals(userId).not());
+
+  Stream<int> _watchCount(Expression<bool> whose) {
     final query = selectOnly(outboxItems)
       ..addColumns([outboxItems.id.count()])
-      ..where(outboxItems.state.isNotIn([OutboxState.synced.index]));
+      ..where(outboxItems.state.isNotIn([OutboxState.synced.index]) & whose);
     return query.map((row) => row.read(outboxItems.id.count()) ?? 0).watchSingle();
   }
 
-  Stream<List<OutboxRow>> watchQueue() {
+  Stream<List<OutboxRow>> watchQueue(String userId) {
     return (select(outboxItems)
-          ..where((t) => t.state.isNotIn([OutboxState.synced.index]))
+          ..where((t) => t.userId.equals(userId) & t.state.isNotIn([OutboxState.synced.index]))
           ..orderBy([(t) => OrderingTerm.asc(t.queuedAt)]))
         .watch();
   }
@@ -369,6 +391,35 @@ class AppDatabase extends _$AppDatabase {
     );
   }
 
+  /// Puts what the operator corrected in the place of a refused entry, and sends
+  /// it again. The same client_uuid: the server has never stored it, and if it
+  /// has after all it must not be stored twice. False when the entry is not
+  /// refused any more.
+  Future<bool> correct(
+    int id, {
+    required Map<String, dynamic> payload,
+    required String summary,
+  }) async {
+    final changed = await (update(outboxItems)
+          ..where((t) =>
+              t.id.equals(id) &
+              (t.state.equalsValue(OutboxState.conflict) | t.state.equalsValue(OutboxState.failed))))
+        .write(
+      OutboxItemsCompanion(
+        payload: Value(jsonEncode(payload)),
+        summary: Value(summary),
+        state: Value(OutboxState.pending),
+        attempts: const Value(0),
+        nextAttemptAt: const Value(null),
+        lastError: const Value(null),
+        errorCode: const Value(null),
+        serverState: const Value(null),
+        updatedAt: Value(DateTime.now()),
+      ),
+    );
+    return changed > 0;
+  }
+
   /// Removes accepted rows older than [keep]. Called after each sync so the
   /// table does not grow without bound over a year of shifts.
   Future<int> purgeSynced({Duration keep = const Duration(hours: 12)}) {
@@ -383,7 +434,8 @@ class AppDatabase extends _$AppDatabase {
   // Master cache
   // -------------------------------------------------------------------------
 
-  /// Replaces the cached masters in one transaction.
+  /// Stores masters in one transaction: on top of what is there, or ([complete])
+  /// in its place, which is how a part that is no longer used goes.
   ///
   /// Transactional so a sync interrupted halfway cannot leave the entry screens
   /// showing parts from one bootstrap and patterns from another.
@@ -391,8 +443,10 @@ class AppDatabase extends _$AppDatabase {
     List<CachedPart>? parts,
     List<CachedPattern>? patterns,
     List<CachedLine>? lines,
+    bool complete = false,
   }) async {
     await transaction(() async {
+      if (complete) await _deleteMasters();
       if (parts != null) {
         await batch((b) => b.insertAllOnConflictUpdate(cachedParts, parts));
       }
@@ -426,14 +480,16 @@ class AppDatabase extends _$AppDatabase {
             ..orderBy([(t) => OrderingTerm.asc(t.code)]))
           .get();
 
+  Future<CachedPattern?> cachedPattern(String id) =>
+      (select(cachedPatterns)..where((t) => t.id.equals(id))).getSingleOrNull();
+
   Future<List<CachedLine>> allCachedLines() =>
       (select(cachedLines)..orderBy([(t) => OrderingTerm.asc(t.sortOrder)])).get();
 
-  Future<bool> hasCachedMasters() async {
-    final count = await (selectOnly(cachedParts)..addColumns([cachedParts.id.count()]))
-        .map((r) => r.read(cachedParts.id.count()) ?? 0)
-        .getSingle();
-    return count > 0;
+  Future<void> _deleteMasters() async {
+    await delete(cachedParts).go();
+    await delete(cachedPatterns).go();
+    await delete(cachedLines).go();
   }
 
   // -------------------------------------------------------------------------
@@ -449,6 +505,7 @@ class AppDatabase extends _$AppDatabase {
     String? lineId,
     String? patternId,
     String? nestingFrameNo,
+    String? userId,
   }) async {
     await into(pendingPhotos).insert(
       PendingPhotosCompanion.insert(
@@ -459,15 +516,17 @@ class AppDatabase extends _$AppDatabase {
         lineId: Value(lineId),
         patternId: Value(patternId),
         nestingFrameNo: Value(nestingFrameNo),
+        userId: Value(userId),
       ),
       mode: InsertMode.insertOrIgnore,
     );
   }
 
-  Future<List<PendingPhoto>> pendingPhotoBatch({int limit = 3}) {
+  Future<List<PendingPhoto>> pendingPhotoBatch({required String userId, int limit = 3}) {
     // Small batches on purpose: these are megabytes each, and a shop-floor
     // uplink that stalls halfway through ten of them helps nobody.
     return (select(pendingPhotos)
+          ..where((t) => t.userId.equals(userId) | t.userId.isNull())
           ..orderBy([(t) => OrderingTerm(expression: t.capturedAt)])
           ..limit(limit))
         .get();
@@ -494,15 +553,13 @@ class AppDatabase extends _$AppDatabase {
     );
   }
 
-    /// Wipes everything. Used on logout so a shared tablet does not leak one
-  /// user's queued entries to the next.
+  /// Used on logout: the masters go, they are one organisation's. What has not
+  /// gone up yet stays, under the name of whoever made it: nobody else sees it
+  /// or sends it, and it goes up when that person signs in here again.
   Future<void> wipe() async {
     await transaction(() async {
-      await delete(outboxItems).go();
-      await delete(cachedParts).go();
-      await delete(cachedPatterns).go();
-      await delete(cachedLines).go();
-      await delete(pendingPhotos).go();
+      await (delete(outboxItems)..where((t) => t.state.equalsValue(OutboxState.synced))).go();
+      await _deleteMasters();
     });
   }
 }

@@ -140,9 +140,18 @@ that read correctly on `#070611` wash out completely on white.
 
 This is the part worth understanding before changing anything.
 
-**An operator's save never depends on the network.** Every entry — nesting receipt, pattern
-run, request, machine-built — is written to the local Drift outbox first and acknowledged
-immediately. Uploading is a separate, retryable concern handled by `SyncService`.
+**An operator's save never depends on the network.** Every nesting receipt and pattern run is
+written to the local Drift outbox first and acknowledged immediately. Uploading is a separate,
+retryable concern handled by `SyncService`. Everything else (requests, approvals, marking a
+machine built, masters, reports, lookup) talks to the server directly and needs a connection.
+
+What works without a network, on a device where somebody is signed in and the lists were pulled
+once: opening the app, Daily Nesting (pattern sheet and single part, with a photo), Pattern
+Runs, and the Sync Queue. The entry forms take lines, patterns and parts from the server when it
+answers within 3 seconds (1 until it has answered once), and from the device otherwise
+(`_orFromDevice` in `providers.dart`). They stand outside the registers, which need the server.
+What has not gone up is listed in the register as waiting. **Signing in needs a network**, and
+so does everything after a log-out.
 
 Screens must therefore go through `syncServiceProvider.queueNesting(...)` and friends, **not**
 the repository, for writes. Reads go through the repositories as normal.
@@ -160,14 +169,15 @@ a timeout that actually succeeded, after a user taps "Sync now" twice — withou
 stock. The backend's `/sync/batch` returns per-item results (`synced` / `duplicate` /
 `conflict` / `error`), and a `duplicate` is a *success* from the device's point of view.
 
-Conflicts (stock moved underneath a queued machine-build, a pattern lost its approval) are
-surfaced on the Sync Queue screen for a human, and they **count toward the unsynced badge** —
-they are unresolved work sitting on the device, and hiding them is how an entry gets silently
-lost.
+Entries the server refuses (a part is no longer used, a pattern lost its approval) are surfaced
+on the Sync Queue screen with the reason. The operator corrects them there, tries again, or
+discards them. They **count toward the unsynced badge** — they are unresolved work sitting on
+the device, and hiding them is how an entry gets silently lost.
 
-Logging out wipes the local queue, so the confirm dialog warns when entries are still waiting.
-A shared shop-floor tablet must not carry one operator's pending entries into the next
-operator's session.
+**An entry belongs to whoever made it.** The server books what arrives under the signed-in
+person, so `SyncService` shows and sends only that person's own entries and photos. Logging out
+clears the cached masters but keeps what has not gone up: it uploads when its owner signs in on
+that device again, and until then the Sync Queue says how many such entries there are.
 
 ---
 
@@ -179,7 +189,7 @@ operator's session.
 | Shortage Matrix | `MATRIX_VIEW` | The familiar machine-wise sheet. Frozen part column + frozen machine header, two linked scroll axes, windowed on both. |
 | Part Coverage | `COVERAGE_VIEW` | The ranked list form. Drill-in shows the walk in words and the ledger that proves the number. |
 | Can I build machine N? | `COVERAGE_VIEW` | Ready, or the exact blocking parts. |
-| Part / Rack Lookup | `PART_VIEW` | Works offline from the cached masters. |
+| Part / Rack Lookup | `PART_VIEW` | Needs the server: stock and location are live. |
 | Daily Nesting | `NESTING_CREATE` | Two modes: **Pattern sheet** (the issued document — header, then numbered positions, one Save) and **Single part** (the four-tap flow, for a correction or an odd piece). |
 | Pattern Runs | `RUN_CREATE` | The app counts the pieces; the preview table is why the operator trusts it. |
 | Patterns | `PATTERN_VIEW` | Frames + their parts. Non-standard frames need Planner approval. |
