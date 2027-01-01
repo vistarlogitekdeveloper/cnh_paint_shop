@@ -4,6 +4,19 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// What the store holds now, compared with what this tab knows.
+enum StoredSession {
+  /// The same session, or the store cannot be read.
+  same,
+
+  /// Another tab has renewed it. [TokenStore] now has the newer pair.
+  renewed,
+
+  /// Another tab signed out, or someone else signed in there. [TokenStore] has
+  /// let go of its pair; what the store holds is not touched.
+  ended,
+}
+
 /// Session persistence.
 ///
 /// Tokens go in the platform keystore (Keychain / EncryptedSharedPreferences /
@@ -25,6 +38,7 @@ class TokenStore {
   static const _kThemeMode = 'cnh.theme_mode';
   static const _kLastSync = 'cnh.last_sync_at';
   static const _kFcmToken = 'cnh.fcm_token';
+  static const _kMasters = 'cnh.masters';
 
   final FlutterSecureStorage _secure;
   final SharedPreferences _prefs;
@@ -48,18 +62,75 @@ class TokenStore {
   /// keystore stays the source of truth across launches.
   String? _accessCache;
 
+  /// The refresh token this tab knows. Open tabs of a browser share one store,
+  /// so what the store holds can be newer: see [reread].
+  String? _refreshCache;
+
+  /// The session in the store is no longer this tab's.
+  bool _letGo = false;
+
   Future<String?> accessToken() async {
+    if (_letGo) return null;
     return _accessCache ??= await _readSecure(_kAccess);
   }
 
-  Future<String?> refreshToken() => _readSecure(_kRefresh);
+  Future<String?> refreshToken() async {
+    if (_letGo) return null;
+    return _refreshCache ??= await _readSecure(_kRefresh);
+  }
+
+  /// Reads the pair from the store again, which another open tab can have
+  /// renewed or ended.
+  Future<StoredSession> reread() async {
+    final held = await refreshToken();
+    final heldAccess = await accessToken();
+    if (held == null) return StoredSession.same;
+    final String? refresh, access;
+    try {
+      await _prefs.reload();
+      // The refresh token first: it is written last, so a new one here means the
+      // access token beside it is the new one too.
+      refresh = await _readSecure(_kRefresh, rethrowErrors: true);
+      access = await _readSecure(_kAccess, rethrowErrors: true);
+    } catch (e) {
+      return StoredSession.same;
+    }
+    // Or this tab itself signed out or in while it was read.
+    if (refresh == held || _refreshCache != held) return StoredSession.same;
+    if (refresh == null || access == null || _personOf(access) != _personOf(heldAccess)) {
+      _accessCache = null;
+      _refreshCache = null;
+      _letGo = true;
+      return StoredSession.ended;
+    }
+    _accessCache = access;
+    _refreshCache = refresh;
+    return StoredSession.renewed;
+  }
+
+  /// Whether a request that was sent with [authorization] is the signed-in
+  /// person's. It is not when somebody else has signed in since.
+  Future<bool> isMine(Object? authorization) async =>
+      authorization is! String || _personOf(authorization) == _personOf(await accessToken());
+
+  /// Who an access token is for. Only compared, never trusted.
+  static String? _personOf(String? accessToken) {
+    try {
+      final payload = base64Url.normalize(accessToken!.split('.')[1]);
+      return '${(jsonDecode(utf8.decode(base64Url.decode(payload))) as Map)['sub']}';
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<void> saveTokens({
     required String access,
     required String refresh,
     String? refreshExpiresAt,
   }) async {
+    _letGo = false;
     _accessCache = access;
+    _refreshCache = refresh;
     await _writeSecure(_kAccess, access);
     await _writeSecure(_kRefresh, refresh);
     if (refreshExpiresAt != null) {
@@ -123,6 +194,27 @@ class TokenStore {
   Future<void> saveLastSyncAt(DateTime at) =>
       _prefs.setString(_kLastSync, at.toIso8601String());
 
+  /// Whose parts, patterns and lines the device holds, and as of when: [at] the
+  /// last pull, [full] the last complete one. Null when it holds none.
+  ({String userId, DateTime at, DateTime full})? get masters {
+    final raw = _prefs.getStringList(_kMasters);
+    final at = raw == null ? null : DateTime.tryParse(raw[1]);
+    final full = raw == null ? null : DateTime.tryParse(raw[2]);
+    return at == null || full == null ? null : (userId: raw![0], at: at, full: full);
+  }
+
+  Future<void> saveMasters(({String userId, DateTime at, DateTime full})? of) async {
+    if (of == null) {
+      await _prefs.remove(_kMasters);
+    } else {
+      await _prefs.setStringList(_kMasters, [
+        of.userId,
+        of.at.toUtc().toIso8601String(),
+        of.full.toUtc().toIso8601String(),
+      ]);
+    }
+  }
+
   String? get fcmToken => _prefs.getString(_kFcmToken);
   Future<void> saveFcmToken(String token) => _prefs.setString(_kFcmToken, token);
 
@@ -132,6 +224,7 @@ class TokenStore {
   /// token). Logging out should not reset the operator's tablet to defaults.
   Future<void> clearSession() async {
     _accessCache = null;
+    _refreshCache = null;
     await _deleteSecure(_kAccess);
     await _deleteSecure(_kRefresh);
     await _prefs.remove(_kRefreshExpiry);
@@ -146,12 +239,13 @@ class TokenStore {
   // a failed write is logged. On web the token then lives only in memory, which
   // is the correct trade-off there anyway.
 
-  Future<String?> _readSecure(String key) async {
+  Future<String?> _readSecure(String key, {bool rethrowErrors = false}) async {
     if (kIsWeb) return _prefs.getString('web.$key');
     try {
       return await _secure.read(key: key);
     } catch (e) {
       debugPrint('[TokenStore] secure read failed for $key: $e');
+      if (rethrowErrors) rethrow;
       return null;
     }
   }

@@ -4,10 +4,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/db/app_database.dart' show OutboxKind;
+import '../../core/network/api_exception.dart';
 import '../../data/models/models.dart';
 import '../../design/design.dart';
 import '../../providers/providers.dart';
 import '../common/common_widgets.dart';
+import '../sync/waiting_entries.dart';
 import 'pallet_photo_field.dart';
 import '../common/pattern_photo.dart';
 import 'pattern_sheet_card.dart';
@@ -80,14 +83,14 @@ class NestingScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final date = ref.watch(nestingRegisterDateProvider);
-    final async = ref.watch(nestingRegisterProvider);
     final canEnter = ref.watch(canProvider(Perm.nestingCreate));
 
     return LineRequired(
-      builder: (context, line) => AsyncBody<({List<NestingEntry> rows, int total, Map<String, dynamic> totals})>(
-        value: async,
+      builder: (context, line) => RefreshIndicator(
         onRefresh: () async => ref.invalidate(nestingRegisterProvider),
-        builder: (context, data) => VPageBody(
+        color: context.v.accent,
+        backgroundColor: context.v.surface2,
+        child: VPageBody(
           children: [
             VPageHeader(
               breadcrumb: const ['Shop floor', 'Daily Nesting'],
@@ -106,6 +109,7 @@ class NestingScreen extends ConsumerWidget {
               ],
             ),
 
+            // Outside the register below, which needs the server: the form does not.
             if (canEnter) ...[
               const _EntryModeSwitch(),
               const SizedBox(height: VSpace.md),
@@ -116,29 +120,69 @@ class NestingScreen extends ConsumerWidget {
               const SizedBox(height: VSpace.xl),
             ],
 
-            VSectionTitle(
-              title: 'Register for ${fmtDate(date)}',
-              subtitle: '${data.total} ${data.total == 1 ? 'entry' : 'entries'} · '
-                  '${fmtQty(_totalQty(data.totals, data.rows))} pieces received.',
-            ),
-
-            if (data.rows.isEmpty)
-              const VEmptyState(
-                title: 'Nothing recorded yet',
-                message: 'The first receipt of the shift goes in above. Entries appear here '
-                    'the moment they are saved, whether or not the network is up.',
-                icon: Icons.move_to_inbox_rounded,
-                compact: true,
-              )
-            else
-              for (final entry in data.rows)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: VSpace.sm),
-                  child: _RegisterRow(entry: entry),
-                ),
+            _Register(line: line, date: date),
           ],
         ),
       ),
+    );
+  }
+}
+
+class _Register extends ConsumerWidget {
+  const _Register({required this.line, required this.date});
+
+  final ProductionLine line;
+  final DateTime date;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final async = ref.watch(nestingRegisterProvider);
+    final data = async.hasError ? null : async.valueOrNull;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        VSectionTitle(
+          title: 'Register for ${fmtDate(date)}',
+          subtitle: data == null
+              ? null
+              : '${data.total} ${data.total == 1 ? 'entry' : 'entries'} · '
+                  '${fmtQty(_totalQty(data.totals, data.rows))} pieces received.',
+        ),
+        WaitingEntries(
+          kind: OutboxKind.nesting,
+          lineId: line.id,
+          day: date,
+          onUploaded: () => ref.invalidate(nestingRegisterProvider),
+        ),
+        async.when(
+          loading: () => const VSkeletonList(rows: 3),
+          error: (error, _) => VErrorState(
+            title: 'Could not load the register',
+            message: describeError(error),
+            code: error is ApiException ? error.code : null,
+            compact: true,
+            onRetry: () => ref.invalidate(nestingRegisterProvider),
+          ),
+          data: (data) => data.rows.isEmpty
+              ? const VEmptyState(
+                  title: 'Nothing in the register yet',
+                  message: 'What you save above is listed here at once, and marked as waiting '
+                      'until it has been uploaded.',
+                  icon: Icons.move_to_inbox_rounded,
+                  compact: true,
+                )
+              : Column(
+                  children: [
+                    for (final entry in data.rows)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: VSpace.sm),
+                        child: _RegisterRow(entry: entry),
+                      ),
+                  ],
+                ),
+        ),
+      ],
     );
   }
 
@@ -518,6 +562,9 @@ class _PartPickerSheetState extends ConsumerState<PartPickerSheet> {
   List<Part> _results = const [];
   String? _error;
 
+  /// The results are this device's own list; the server has not answered.
+  bool _fromDevice = false;
+
   @override
   void dispose() {
     _debounce?.cancel();
@@ -545,15 +592,43 @@ class _PartPickerSheetState extends ConsumerState<PartPickerSheet> {
     }
 
     setState(() => _searching = true);
+    bool outdated() => !mounted || _query != query;
+
+    // What the device knows first, and at once: in a dead spot the server's
+    // answer takes long or never comes.
+    final server = ref.read(masterRepositoryProvider).searchParts(query, limit: 30)..ignore();
+    List<Part> known;
     try {
-      final rows = await ref.read(masterRepositoryProvider).searchParts(query, limit: 30);
-      if (!mounted) return;
-      setState(() => _results = rows);
+      known = await ref.read(syncServiceProvider).searchKnownParts(query);
+    } catch (_) {
+      known = const [];
+    }
+    if (outdated()) return;
+    if (known.isNotEmpty) {
+      setState(() {
+        _results = known;
+        _fromDevice = true;
+        _searching = false;
+      });
+    }
+
+    try {
+      final rows = await server;
+      if (outdated()) return;
+      setState(() {
+        _results = rows;
+        _fromDevice = false;
+      });
     } catch (error) {
-      if (!mounted) return;
-      setState(() => _error = describeError(error));
+      if (outdated()) return;
+      final noAnswer = error is ApiException && error.isNoAnswer;
+      if (noAnswer && known.isNotEmpty) return;
+      setState(() => _error = noAnswer
+          ? 'No part like “$query” in the list on this device, and the server does not answer. '
+              'Check the number, or try again when you are connected.'
+          : describeError(error));
     } finally {
-      if (mounted) setState(() => _searching = false);
+      if (!outdated()) setState(() => _searching = false);
     }
   }
 
@@ -625,13 +700,15 @@ class _PartPickerSheetState extends ConsumerState<PartPickerSheet> {
             child: Row(
               children: [
                 Expanded(child: PartIdentity(part: part, dense: true)),
-                Text(
-                  fmtQty(part.availableStock),
-                  style: context.text.titleSmall?.copyWith(
-                    fontSize: 13,
-                    fontFeatures: const [FontFeature.tabularFigures()],
+                // The stock this device knows is hours old: better none.
+                if (!_fromDevice)
+                  Text(
+                    fmtQty(part.availableStock),
+                    style: context.text.titleSmall?.copyWith(
+                      fontSize: 13,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
-                ),
                 const SizedBox(width: VSpace.xs),
                 Icon(Icons.chevron_right_rounded, size: 18, color: v.txt3),
               ],

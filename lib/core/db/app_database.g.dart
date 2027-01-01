@@ -2759,6 +2759,15 @@ class $PendingPhotosTable extends PendingPhotos
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _userIdMeta = const VerificationMeta('userId');
+  @override
+  late final GeneratedColumn<String> userId = GeneratedColumn<String>(
+    'user_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -2771,6 +2780,7 @@ class $PendingPhotosTable extends PendingPhotos
     capturedAt,
     attempts,
     lastError,
+    userId,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2850,6 +2860,12 @@ class $PendingPhotosTable extends PendingPhotos
         lastError.isAcceptableOrUnknown(data['last_error']!, _lastErrorMeta),
       );
     }
+    if (data.containsKey('user_id')) {
+      context.handle(
+        _userIdMeta,
+        userId.isAcceptableOrUnknown(data['user_id']!, _userIdMeta),
+      );
+    }
     return context;
   }
 
@@ -2899,6 +2915,10 @@ class $PendingPhotosTable extends PendingPhotos
         DriftSqlType.string,
         data['${effectivePrefix}last_error'],
       ),
+      userId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}user_id'],
+      ),
     );
   }
 
@@ -2922,6 +2942,10 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
   final DateTime capturedAt;
   final int attempts;
   final String? lastError;
+
+  /// Who took it, like [OutboxItems.userId]. Null only on a photo from before
+  /// this column whose entry has already gone up.
+  final String? userId;
   const PendingPhoto({
     required this.id,
     required this.clientUuid,
@@ -2933,6 +2957,7 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
     required this.capturedAt,
     required this.attempts,
     this.lastError,
+    this.userId,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -2954,6 +2979,9 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
     map['attempts'] = Variable<int>(attempts);
     if (!nullToAbsent || lastError != null) {
       map['last_error'] = Variable<String>(lastError);
+    }
+    if (!nullToAbsent || userId != null) {
+      map['user_id'] = Variable<String>(userId);
     }
     return map;
   }
@@ -2978,6 +3006,9 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
       lastError: lastError == null && nullToAbsent
           ? const Value.absent()
           : Value(lastError),
+      userId: userId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(userId),
     );
   }
 
@@ -2997,6 +3028,7 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
       capturedAt: serializer.fromJson<DateTime>(json['capturedAt']),
       attempts: serializer.fromJson<int>(json['attempts']),
       lastError: serializer.fromJson<String?>(json['lastError']),
+      userId: serializer.fromJson<String?>(json['userId']),
     );
   }
   @override
@@ -3013,6 +3045,7 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
       'capturedAt': serializer.toJson<DateTime>(capturedAt),
       'attempts': serializer.toJson<int>(attempts),
       'lastError': serializer.toJson<String?>(lastError),
+      'userId': serializer.toJson<String?>(userId),
     };
   }
 
@@ -3027,6 +3060,7 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
     DateTime? capturedAt,
     int? attempts,
     Value<String?> lastError = const Value.absent(),
+    Value<String?> userId = const Value.absent(),
   }) => PendingPhoto(
     id: id ?? this.id,
     clientUuid: clientUuid ?? this.clientUuid,
@@ -3040,6 +3074,7 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
     capturedAt: capturedAt ?? this.capturedAt,
     attempts: attempts ?? this.attempts,
     lastError: lastError.present ? lastError.value : this.lastError,
+    userId: userId.present ? userId.value : this.userId,
   );
   PendingPhoto copyWithCompanion(PendingPhotosCompanion data) {
     return PendingPhoto(
@@ -3059,6 +3094,7 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
           : this.capturedAt,
       attempts: data.attempts.present ? data.attempts.value : this.attempts,
       lastError: data.lastError.present ? data.lastError.value : this.lastError,
+      userId: data.userId.present ? data.userId.value : this.userId,
     );
   }
 
@@ -3074,7 +3110,8 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
           ..write('nestingFrameNo: $nestingFrameNo, ')
           ..write('capturedAt: $capturedAt, ')
           ..write('attempts: $attempts, ')
-          ..write('lastError: $lastError')
+          ..write('lastError: $lastError, ')
+          ..write('userId: $userId')
           ..write(')'))
         .toString();
   }
@@ -3091,6 +3128,7 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
     capturedAt,
     attempts,
     lastError,
+    userId,
   );
   @override
   bool operator ==(Object other) =>
@@ -3105,7 +3143,8 @@ class PendingPhoto extends DataClass implements Insertable<PendingPhoto> {
           other.nestingFrameNo == this.nestingFrameNo &&
           other.capturedAt == this.capturedAt &&
           other.attempts == this.attempts &&
-          other.lastError == this.lastError);
+          other.lastError == this.lastError &&
+          other.userId == this.userId);
 }
 
 class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
@@ -3119,6 +3158,7 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
   final Value<DateTime> capturedAt;
   final Value<int> attempts;
   final Value<String?> lastError;
+  final Value<String?> userId;
   const PendingPhotosCompanion({
     this.id = const Value.absent(),
     this.clientUuid = const Value.absent(),
@@ -3130,6 +3170,7 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
     this.capturedAt = const Value.absent(),
     this.attempts = const Value.absent(),
     this.lastError = const Value.absent(),
+    this.userId = const Value.absent(),
   });
   PendingPhotosCompanion.insert({
     this.id = const Value.absent(),
@@ -3142,6 +3183,7 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
     required DateTime capturedAt,
     this.attempts = const Value.absent(),
     this.lastError = const Value.absent(),
+    this.userId = const Value.absent(),
   }) : clientUuid = Value(clientUuid),
        bytes = Value(bytes),
        capturedAt = Value(capturedAt);
@@ -3156,6 +3198,7 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
     Expression<DateTime>? capturedAt,
     Expression<int>? attempts,
     Expression<String>? lastError,
+    Expression<String>? userId,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -3168,6 +3211,7 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
       if (capturedAt != null) 'captured_at': capturedAt,
       if (attempts != null) 'attempts': attempts,
       if (lastError != null) 'last_error': lastError,
+      if (userId != null) 'user_id': userId,
     });
   }
 
@@ -3182,6 +3226,7 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
     Value<DateTime>? capturedAt,
     Value<int>? attempts,
     Value<String?>? lastError,
+    Value<String?>? userId,
   }) {
     return PendingPhotosCompanion(
       id: id ?? this.id,
@@ -3194,6 +3239,7 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
       capturedAt: capturedAt ?? this.capturedAt,
       attempts: attempts ?? this.attempts,
       lastError: lastError ?? this.lastError,
+      userId: userId ?? this.userId,
     );
   }
 
@@ -3230,6 +3276,9 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
     if (lastError.present) {
       map['last_error'] = Variable<String>(lastError.value);
     }
+    if (userId.present) {
+      map['user_id'] = Variable<String>(userId.value);
+    }
     return map;
   }
 
@@ -3245,7 +3294,8 @@ class PendingPhotosCompanion extends UpdateCompanion<PendingPhoto> {
           ..write('nestingFrameNo: $nestingFrameNo, ')
           ..write('capturedAt: $capturedAt, ')
           ..write('attempts: $attempts, ')
-          ..write('lastError: $lastError')
+          ..write('lastError: $lastError, ')
+          ..write('userId: $userId')
           ..write(')'))
         .toString();
   }
@@ -4538,6 +4588,7 @@ typedef $$PendingPhotosTableCreateCompanionBuilder =
       required DateTime capturedAt,
       Value<int> attempts,
       Value<String?> lastError,
+      Value<String?> userId,
     });
 typedef $$PendingPhotosTableUpdateCompanionBuilder =
     PendingPhotosCompanion Function({
@@ -4551,6 +4602,7 @@ typedef $$PendingPhotosTableUpdateCompanionBuilder =
       Value<DateTime> capturedAt,
       Value<int> attempts,
       Value<String?> lastError,
+      Value<String?> userId,
     });
 
 class $$PendingPhotosTableFilterComposer
@@ -4609,6 +4661,11 @@ class $$PendingPhotosTableFilterComposer
 
   ColumnFilters<String> get lastError => $composableBuilder(
     column: $table.lastError,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get userId => $composableBuilder(
+    column: $table.userId,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -4671,6 +4728,11 @@ class $$PendingPhotosTableOrderingComposer
     column: $table.lastError,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<String> get userId => $composableBuilder(
+    column: $table.userId,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$PendingPhotosTableAnnotationComposer
@@ -4717,6 +4779,9 @@ class $$PendingPhotosTableAnnotationComposer
 
   GeneratedColumn<String> get lastError =>
       $composableBuilder(column: $table.lastError, builder: (column) => column);
+
+  GeneratedColumn<String> get userId =>
+      $composableBuilder(column: $table.userId, builder: (column) => column);
 }
 
 class $$PendingPhotosTableTableManager
@@ -4760,6 +4825,7 @@ class $$PendingPhotosTableTableManager
                 Value<DateTime> capturedAt = const Value.absent(),
                 Value<int> attempts = const Value.absent(),
                 Value<String?> lastError = const Value.absent(),
+                Value<String?> userId = const Value.absent(),
               }) => PendingPhotosCompanion(
                 id: id,
                 clientUuid: clientUuid,
@@ -4771,6 +4837,7 @@ class $$PendingPhotosTableTableManager
                 capturedAt: capturedAt,
                 attempts: attempts,
                 lastError: lastError,
+                userId: userId,
               ),
           createCompanionCallback:
               ({
@@ -4784,6 +4851,7 @@ class $$PendingPhotosTableTableManager
                 required DateTime capturedAt,
                 Value<int> attempts = const Value.absent(),
                 Value<String?> lastError = const Value.absent(),
+                Value<String?> userId = const Value.absent(),
               }) => PendingPhotosCompanion.insert(
                 id: id,
                 clientUuid: clientUuid,
@@ -4795,6 +4863,7 @@ class $$PendingPhotosTableTableManager
                 capturedAt: capturedAt,
                 attempts: attempts,
                 lastError: lastError,
+                userId: userId,
               ),
           withReferenceMapper: (p0) => p0
               .map((e) => (e.readTable(table), BaseReferences(db, table, e)))

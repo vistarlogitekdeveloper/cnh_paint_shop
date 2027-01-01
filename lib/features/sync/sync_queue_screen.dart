@@ -8,6 +8,7 @@ import '../../core/sync/sync_service.dart';
 import '../../design/design.dart';
 import '../../providers/providers.dart';
 import '../common/common_widgets.dart';
+import 'correct_entry_sheet.dart';
 
 /// ---------------------------------------------------------------------------
 /// The pending queue — the offline promise, made inspectable.
@@ -18,10 +19,13 @@ import '../common/common_widgets.dart';
 /// row, what it is, how many times it has been tried, and what the server said
 /// when it refused.
 ///
-/// Nothing here can edit a payload. A conflicted row is either retried (after
-/// the cause is fixed — the Planner approved the pattern, the material arrived)
-/// or abandoned. Silently rewriting what an operator entered would defeat the
-/// point of the register being provable.
+/// A refused row is retried (after the cause is fixed — the Planner approved the
+/// pattern), corrected by the operator, or abandoned. Nothing is ever rewritten
+/// for them, and nothing that is in the register can be changed here: a refused
+/// entry never got there.
+///
+/// It shows the signed-in person's own entries. Of other people's, which this
+/// device also keeps, it says how many there are.
 /// ---------------------------------------------------------------------------
 class SyncQueueScreen extends ConsumerWidget {
   const SyncQueueScreen({super.key});
@@ -30,14 +34,20 @@ class SyncQueueScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final queue = ref.watch(syncQueueProvider);
     final status = ref.watch(syncStatusProvider).valueOrNull ?? const SyncStatus();
+    final others = ref.watch(othersWaitingProvider).valueOrNull ?? 0;
+    final othersNote = others == 0
+        ? null
+        : '$others ${others == 1 ? 'entry' : 'entries'} on this device ${others == 1 ? 'was' : 'were'} '
+            'made by someone else. They upload when that person signs in here again.';
 
     return AsyncBody<List<OutboxRow>>(
       value: queue,
       onRefresh: () async => ref.read(syncServiceProvider).flush(force: true),
       isEmpty: (rows) => rows.isEmpty,
       emptyTitle: 'Nothing waiting',
-      emptyMessage: 'Every entry made on this device has reached the server. '
-          'You can keep working offline — anything saved will show up here until it uploads.',
+      emptyMessage: 'Every entry you made on this device has reached the server. Without a '
+          'connection, nesting receipts and pattern runs wait here until they upload.'
+          '${othersNote == null ? '' : '\n\n$othersNote'}',
       builder: (context, rows) {
         final conflicts = rows.where((r) => r.state == OutboxState.conflict).toList();
         final waiting = rows.where((r) => r.state != OutboxState.conflict).toList();
@@ -64,12 +74,17 @@ class SyncQueueScreen extends ConsumerWidget {
             ),
 
             _StatusStrip(status: status, queued: waiting.length, conflicts: conflicts.length),
+            if (othersNote != null) ...[
+              const SizedBox(height: VSpace.md),
+              Text(othersNote, style: context.text.bodySmall?.copyWith(color: context.v.txt3)),
+            ],
 
             if (conflicts.isNotEmpty) ...[
               const SizedBox(height: VSpace.xl),
               const VSectionTitle(
                 title: 'Needs your attention',
-                subtitle: 'The server refused these. Retrying alone will not fix them.',
+                subtitle: 'The server refused these. Each one says why: correct it, or try '
+                    'again once the cause is gone.',
               ),
               for (final row in conflicts)
                 Padding(
@@ -155,6 +170,7 @@ class _QueueCard extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final v = context.v;
     final conflict = row.state == OutboxState.conflict;
+    // An answer of the server to this one entry, not a missing connection.
     final failed = row.state == OutboxState.failed;
     final status = conflict
         ? VStatus.critical
@@ -216,13 +232,20 @@ class _QueueCard extends ConsumerWidget {
             ),
           ],
 
-          if (conflict) ...[
+          if (conflict || failed) ...[
             const SizedBox(height: VSpace.md),
             Wrap(
               spacing: VSpace.sm,
               runSpacing: VSpace.xs,
               children: [
-                VButton(
+                if (CorrectEntrySheet.canCorrect(row))
+                  VButton(
+                    label: 'Correct',
+                    icon: Icons.edit_rounded,
+                    size: VButtonSize.small,
+                    onPressed: () => CorrectEntrySheet.show(context, row),
+                  ),
+                VButton.ghost(
                   label: 'Try again',
                   icon: Icons.refresh_rounded,
                   size: VButtonSize.small,

@@ -404,10 +404,11 @@ class _UserFooter extends ConsumerWidget {
         title: const Text('Log out?'),
         content: Text(
           pending > 0
-              // This matters: logging out wipes the local queue, so an operator
-              // with unsynced entries must be told before, not after.
-              ? 'You have $pending ${pending == 1 ? 'entry' : 'entries'} still waiting to sync. '
-                  'Logging out will discard them. Sync first if you can.'
+              // They stay, but nobody else can send them: an operator who does
+              // not come back to this device must know that before, not after.
+              ? 'You have $pending ${pending == 1 ? 'entry that has' : 'entries that have'} not been '
+                  'uploaded. They stay on this device and upload when you sign in here again. '
+                  'Sync first if you can.'
               : 'You will need your employee code and password to sign back in.',
         ),
         actions: [
@@ -442,7 +443,7 @@ class _UserFooter extends ConsumerWidget {
       VToast.warning(
         context,
         'Signed out',
-        detail: 'Entries stored on this device could not be cleared.',
+        detail: 'The part and pattern lists on this device could not be cleared.',
       );
     }
   }

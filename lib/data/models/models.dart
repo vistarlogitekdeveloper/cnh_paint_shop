@@ -1788,6 +1788,17 @@ class SyncItemResult {
   bool get isAccepted => status == 'synced' || status == 'duplicate';
   bool get isConflict => status == 'conflict';
 
+  /// Refused for good: sending the same entry again gets the same answer, so it
+  /// needs the operator. Any other error is tried again later.
+  bool get isRefused => isConflict || (status == 'error' && _refusals.contains(code));
+
+  static const _refusals = {
+    'PART_NOT_FOUND',
+    'PART_INACTIVE',
+    'INVALID_QTY',
+    'FORBIDDEN',
+  };
+
   factory SyncItemResult.fromJson(Map<String, dynamic> json) => SyncItemResult(
         clientUuid: json['client_uuid']?.toString() ?? '',
         status: json['status']?.toString() ?? 'error',

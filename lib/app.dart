@@ -3,17 +3,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/push/push_service.dart';
 import 'design/design.dart';
-import 'features/auth/splash_screen.dart';
 import 'providers/providers.dart';
 import 'router/app_router.dart';
 
 /// The app root.
 ///
-/// Shows the splash for ~2.2s over the real app while the brand assets are
-/// precached and the router settles. It is not a stall for its own sake: on a
-/// cold start the token read, the master-cache open and the first dashboard
-/// fetch all land inside that window, so the first screen the operator sees is
-/// already populated.
+/// No start screen of its own: main() knows who is signed in before the first
+/// frame, and until then the browser page (web/index.html) or the phone shows one.
 class CnhPaintShopApp extends ConsumerStatefulWidget {
   const CnhPaintShopApp({super.key});
 
@@ -22,8 +18,6 @@ class CnhPaintShopApp extends ConsumerStatefulWidget {
 }
 
 class _CnhPaintShopAppState extends ConsumerState<CnhPaintShopApp> {
-  bool _splashDone = false;
-
   @override
   void initState() {
     super.initState();
@@ -84,17 +78,6 @@ class _CnhPaintShopAppState extends ConsumerState<CnhPaintShopApp> {
       // A gentle theme cross-fade rather than a hard cut when the toggle is used.
       themeAnimationDuration: VMotion.base,
       themeAnimationCurve: VMotion.enter,
-      builder: (context, child) {
-        return Stack(
-          children: [
-            // The real app is built underneath the splash, so it is warm and
-            // laid out by the time the splash lifts.
-            if (child != null) child,
-            if (!_splashDone)
-              SplashScreen(onComplete: () => setState(() => _splashDone = true)),
-          ],
-        );
-      },
     );
   }
 }

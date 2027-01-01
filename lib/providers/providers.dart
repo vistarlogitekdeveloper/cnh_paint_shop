@@ -88,6 +88,7 @@ final syncServiceProvider = Provider<SyncService>((ref) {
     sync: ref.watch(syncRepositoryProvider),
     nesting: ref.watch(nestingRepositoryProvider),
     tokens: ref.watch(tokenStoreProvider),
+    userId: () => ref.read(currentUserProvider)?.id,
   );
   ref.onDispose(service.dispose);
   return service;
@@ -101,14 +102,24 @@ final syncStatusProvider = StreamProvider<SyncStatus>((ref) {
   return service.status.startWith(service.currentStatus);
 });
 
-/// The unsynced badge count.
+/// The unsynced badge count. Like the queue, it is the signed-in person's own.
 final pendingSyncCountProvider = StreamProvider<int>((ref) {
+  ref.watch(_userIdProvider);
   return ref.watch(syncServiceProvider).watchPendingCount();
 });
 
 final syncQueueProvider = StreamProvider<List<OutboxRow>>((ref) {
+  ref.watch(_userIdProvider);
   return ref.watch(syncServiceProvider).watchQueue();
 });
+
+/// How many entries of other people wait on this device.
+final othersWaitingProvider = StreamProvider<int>((ref) {
+  ref.watch(_userIdProvider);
+  return ref.watch(syncServiceProvider).watchOthersCount();
+});
+
+final _userIdProvider = Provider<String?>((ref) => ref.watch(currentUserProvider)?.id);
 
 extension _StartWith<T> on Stream<T> {
   Stream<T> startWith(T value) async* {
@@ -129,6 +140,7 @@ class AuthState {
     this.status = AuthStatus.unknown,
     this.error,
     this.busy = false,
+    this.confirmed = false,
   });
 
   final AppUser? user;
@@ -141,6 +153,10 @@ class AuthState {
   final String? error;
   final bool busy;
 
+  /// The server has answered for this session since the app was opened. Until
+  /// then it is the one the device remembers.
+  final bool confirmed;
+
   bool get isAuthenticated => status == AuthStatus.authenticated && user != null;
 
   AuthState copyWith({
@@ -149,6 +165,7 @@ class AuthState {
     AuthStatus? status,
     String? error,
     bool? busy,
+    bool? confirmed,
   }) {
     return AuthState(
       user: user ?? this.user,
@@ -156,6 +173,7 @@ class AuthState {
       status: status ?? this.status,
       error: error,
       busy: busy ?? this.busy,
+      confirmed: confirmed ?? this.confirmed,
     );
   }
 }
@@ -201,6 +219,10 @@ class AuthController extends Notifier<AuthState> {
     // Signed out, or someone else signed in, while it was asked.
     bool outdated() => state.user?.id != userId;
 
+    // Watches the connection from the first moment, not from the first answer:
+    // started without a network, the app is to say so, and to upload by itself.
+    ref.read(syncServiceProvider).start();
+
     var answered = false;
     try {
       final user = await ref.read(authRepositoryProvider).me();
@@ -208,7 +230,7 @@ class AuthController extends Notifier<AuthState> {
       answered = true;
       await ref.read(tokenStoreProvider).saveUser(user.toJson());
       // A role change or a deactivation server-side takes effect here.
-      state = state.copyWith(user: user, status: AuthStatus.authenticated);
+      state = state.copyWith(user: user, status: AuthStatus.authenticated, confirmed: true);
       await _afterAuthenticated();
     } on ApiException catch (e) {
       if (e.endsSession && !outdated()) await _clear();
@@ -242,6 +264,7 @@ class AuthController extends Notifier<AuthState> {
         user: result.user,
         lines: result.lines,
         status: AuthStatus.authenticated,
+        confirmed: true,
       );
 
       await _afterAuthenticated();
@@ -295,8 +318,9 @@ class AuthController extends Notifier<AuthState> {
           fcmToken: tokens.fcmToken,
         );
 
-    // Wipe the local queue and cache: a shared shop-floor tablet must not carry
-    // one operator's pending entries into the next operator's session.
+    // Clear what the device knows for working offline. Entries that have not gone
+    // up stay, each under whoever made it: a shared shop-floor tablet must not
+    // lose them, nor show or send them in the next operator's session.
     //
     // This threw for real on the web build. Drift opens lazily, so the wasm
     // database is not touched until the first query — and the first query in a
@@ -398,11 +422,48 @@ final canProvider = Provider.family<bool, String>((ref, permission) {
 // Lines & the selected line
 // ===========================================================================
 
+/// What the server says, or what the device knows when it does not answer.
+///
+/// A dead spot often does not refuse a connection but leaves it hanging, and
+/// nobody waits 20 seconds with a frame in their hands: after 3 seconds, or 1
+/// while the server has not answered at all since the app was opened, the
+/// device's own copy is shown. Without one, the server is waited for.
+Future<T> _orFromDevice<T extends Object>(
+  Ref ref,
+  Future<T> Function() server,
+  Future<T?> Function() device,
+) async {
+  final patience = Duration(seconds: ref.read(authControllerProvider).confirmed ? 3 : 1);
+  final asked = server();
+  try {
+    return await asked.timeout(patience);
+  } on ApiException catch (e) {
+    if (!e.isNoAnswer) rethrow;
+  } on TimeoutException {
+    asked.ignore();
+  }
+  T? known;
+  try {
+    known = await device();
+  } catch (error) {
+    // No local database (the web build without its wasm file): only the server.
+    debugPrint('[offline] the device copy could not be read: $error');
+  }
+  return known ?? await asked;
+}
+
 /// The active lines. Seeded from the login response, refetched on demand.
 final linesProvider = FutureProvider<List<ProductionLine>>((ref) async {
-  final fromLogin = ref.watch(authControllerProvider).lines;
+  final fromLogin = ref.watch(authControllerProvider.select((auth) => auth.lines));
+  // Opened without an answer, they are the ones the device knew: asked for again
+  // once the server answers.
+  ref.watch(authControllerProvider.select((auth) => auth.confirmed));
   if (fromLogin.isNotEmpty) return fromLogin;
-  return ref.watch(masterRepositoryProvider).lines();
+  return _orFromDevice(
+    ref,
+    ref.watch(masterRepositoryProvider).lines,
+    ref.watch(syncServiceProvider).knownLines,
+  );
 });
 
 /// Which line the app bar is showing.
@@ -578,13 +639,20 @@ final machineDetailProvider =
 
 final patternsProvider = FutureProvider.autoDispose<List<Pattern>>((ref) async {
   final lineId = ref.watch(selectedLineIdProvider);
-  final result = await ref.watch(masterRepositoryProvider).patterns(lineId: lineId, limit: 300);
-  return result.rows;
+  final masters = ref.watch(masterRepositoryProvider);
+  final sync = ref.watch(syncServiceProvider);
+  return _orFromDevice(
+    ref,
+    () async => (await masters.patterns(lineId: lineId, limit: 300)).rows,
+    () async => lineId == null ? null : await sync.knownPatterns(lineId),
+  );
 });
 
 final patternDetailProvider = FutureProvider.autoDispose
     .family<({Pattern pattern, List<PatternItem> items}), String>((ref, patternId) {
-  return ref.watch(masterRepositoryProvider).pattern(patternId);
+  final masters = ref.watch(masterRepositoryProvider);
+  final sync = ref.watch(syncServiceProvider);
+  return _orFromDevice(ref, () => masters.pattern(patternId), () => sync.knownPattern(patternId));
 });
 
 // ===========================================================================

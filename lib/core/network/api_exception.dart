@@ -33,6 +33,12 @@ class ApiException implements Exception {
   /// is not that: with no envelope to read, its code is `HTTP_403`.
   bool get endsSession => (isAuth || isForbidden) && code != 'HTTP_$statusCode';
 
+  /// The API did not answer: no connection, no reply in time, a server error, or
+  /// the page of some proxy. What the device knows will have to do.
+  bool get isNoAnswer =>
+      kind != ApiErrorKind.cancelled &&
+      (statusCode == null || statusCode! >= 500 || code == 'HTTP_$statusCode');
+
   bool get isConflict => statusCode == 409;
   bool get isValidation => statusCode == 400 || statusCode == 422;
 
@@ -76,7 +82,8 @@ class ApiException implements Exception {
           kind: ApiErrorKind.timeout,
         ),
       DioExceptionType.connectionError => const ApiException(
-          message: 'No connection to the server. You can keep working — entries are saved on this device.',
+          message: 'No connection to the server. Nesting receipts and pattern runs are still saved on '
+              'this device. For anything else, try again when you are connected.',
           code: 'OFFLINE',
           kind: ApiErrorKind.network,
         ),

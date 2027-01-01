@@ -2,11 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/db/app_database.dart' show OutboxKind;
+import '../../core/network/api_exception.dart';
 import '../../data/models/models.dart';
 import '../../design/design.dart';
 import '../../providers/providers.dart';
 import '../common/common_widgets.dart';
 import '../common/pattern_photo.dart';
+import '../sync/waiting_entries.dart';
 
 /// ---------------------------------------------------------------------------
 /// Pattern Runs — "we hung pattern P and ran N frames."
@@ -28,14 +31,14 @@ class RunsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final date = ref.watch(nestingRegisterDateProvider);
-    final async = ref.watch(patternRunsProvider);
     final canEnter = ref.watch(canProvider(Perm.runCreate));
 
     return LineRequired(
-      builder: (context, line) => AsyncBody<List<PatternRun>>(
-        value: async,
+      builder: (context, line) => RefreshIndicator(
         onRefresh: () async => ref.invalidate(patternRunsProvider),
-        builder: (context, runs) => VPageBody(
+        color: context.v.accent,
+        backgroundColor: context.v.surface2,
+        child: VPageBody(
           children: [
             VPageHeader(
               breadcrumb: const ['Shop floor', 'Pattern Runs'],
@@ -54,36 +57,80 @@ class RunsScreen extends ConsumerWidget {
               ],
             ),
 
+            // Outside the register below, which needs the server: the form does not.
             if (canEnter) ...[
               _RunEntryCard(line: line),
               const SizedBox(height: VSpace.xl),
             ],
 
-            VSectionTitle(
-              title: 'Runs on ${fmtDate(date)}',
-              subtitle: runs.isEmpty
-                  ? 'Nothing yet.'
-                  : '${runs.length} ${runs.length == 1 ? 'run' : 'runs'} · '
-                      '${runs.fold<int>(0, (sum, run) => sum + run.frameCount)} frames.',
-            ),
-
-            if (runs.isEmpty)
-              const VEmptyState(
-                title: 'No runs recorded',
-                message: 'Record the first frame of the shift above. The register updates '
-                    'as soon as it is saved.',
-                icon: Icons.dynamic_feed_rounded,
-                compact: true,
-              )
-            else
-              for (final run in runs)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: VSpace.sm),
-                  child: _RunRow(run: run),
-                ),
+            _Register(line: line, date: date),
           ],
         ),
       ),
+    );
+  }
+}
+
+class _Register extends ConsumerWidget {
+  const _Register({required this.line, required this.date});
+
+  final ProductionLine line;
+  final DateTime date;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final async = ref.watch(patternRunsProvider);
+    final runs = async.hasError ? null : async.valueOrNull;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        VSectionTitle(
+          title: 'Runs on ${fmtDate(date)}',
+          subtitle: runs == null
+              ? null
+              : runs.isEmpty
+                  ? 'Nothing in the register yet.'
+                  : '${runs.length} ${runs.length == 1 ? 'run' : 'runs'} · '
+                      '${runs.fold<int>(0, (sum, run) => sum + run.frameCount)} frames.',
+        ),
+        WaitingEntries(
+          kind: OutboxKind.patternRun,
+          lineId: line.id,
+          day: date,
+          onUploaded: () {
+            ref.invalidate(patternRunsProvider);
+            ref.invalidate(nestingRegisterProvider);
+          },
+        ),
+        async.when(
+          loading: () => const VSkeletonList(rows: 3),
+          error: (error, _) => VErrorState(
+            title: 'Could not load the runs',
+            message: describeError(error),
+            code: error is ApiException ? error.code : null,
+            compact: true,
+            onRetry: () => ref.invalidate(patternRunsProvider),
+          ),
+          data: (runs) => runs.isEmpty
+              ? const VEmptyState(
+                  title: 'No runs recorded',
+                  message: 'What you save above is listed here at once, and marked as waiting '
+                      'until it has been uploaded.',
+                  icon: Icons.dynamic_feed_rounded,
+                  compact: true,
+                )
+              : Column(
+                  children: [
+                    for (final run in runs)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: VSpace.sm),
+                        child: _RunRow(run: run),
+                      ),
+                  ],
+                ),
+        ),
+      ],
     );
   }
 }
@@ -179,6 +226,13 @@ class _RunEntryCardState extends ConsumerState<_RunEntryCard> {
 
           if (patternsAsync.isLoading)
             const VSkeletonList(rows: 1, height: 56)
+          else if (!patternsAsync.hasValue)
+            VErrorState(
+              title: 'Could not load the patterns',
+              message: describeError(patternsAsync.error!),
+              compact: true,
+              onRetry: () => ref.invalidate(patternsProvider),
+            )
           else if (patterns.isEmpty)
             const VEmptyState(
               title: 'No patterns on this line',

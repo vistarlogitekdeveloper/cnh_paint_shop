@@ -63,6 +63,9 @@ class LineRequired extends ConsumerWidget {
     final linesAsync = ref.watch(linesProvider);
 
     return linesAsync.when(
+      // Asked for again while a form is open: the form, and what is typed in it,
+      // stays.
+      skipLoadingOnReload: true,
       loading: () => const Padding(
         padding: EdgeInsets.all(VSpace.xl),
         child: VSkeletonList(rows: 5),
