@@ -26,8 +26,10 @@ flutter run
 ```
 
 `API_BASE_URL` is the CRM **host**; the `/api/v1/cnh-paint-shop` path is appended by
-`Env.apiBaseUrl`. It defaults to the deployed CRM so a fresh checkout runs on any machine and
-any target with no backend of your own.
+`Env.apiBaseUrl`. In a debug run it defaults to the deployed CRM so a fresh checkout runs on any
+machine and any target with no backend of your own. A release build has no default: it stops
+without an address. On Cloudflare `build.sh` chooses it: `main` talks to production, every other
+branch to UAT; the build variable `API_BASE_URL` (only `https://host`) overrides both.
 
 | dart-define | Default | Purpose |
 |---|---|---|
@@ -275,7 +277,7 @@ initialised and the app behaves exactly as before. To switch it on:
   `bash build.sh`, that is all: `build.sh` passes the two defines only when both are set. If
   it is an inline `flutter build web ...` command instead, append
   ` --dart-define=ET_APP_ID=$ET_APP_ID --dart-define=ET_WRITE_KEY=$ET_WRITE_KEY` to it.
-- APK: `flutter build apk --release --dart-define=ET_APP_ID=paintshop_app --dart-define=ET_WRITE_KEY=wk_...`
+- APK: `flutter build apk --release --dart-define=API_BASE_URL=https://api.vistarlogitek.com --dart-define=ET_APP_ID=paintshop_app --dart-define=ET_WRITE_KEY=wk_...`
 
 Events go to the host of `API_BASE_URL` (a UAT build reports to UAT); `ET_BASE_URL`
 overrides it.
